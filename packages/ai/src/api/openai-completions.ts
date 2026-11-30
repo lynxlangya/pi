@@ -78,6 +78,17 @@ import {
 	resolveJsonSchemaStrictSampling,
 } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
+import {
+	appendOpenAIReasoningDetail,
+	type CompletionsThinkingSignature,
+	decodeLegacyToolCallReasoningDetail,
+	decodeThinkingSignature,
+	encodeThinkingSignature,
+	isOpenAIReasoningDetail,
+	OPENAI_COMPLETIONS_REASONING_FIELDS,
+	type OpenAICompletionsReasoningField,
+	type OpenAIReasoningDetail,
+} from "./openai-completions-reasoning.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import {
 	buildBaseOptions,
@@ -143,37 +154,6 @@ function isImageContentBlock(block: { type: string }): block is ImageContent {
 	return block.type === "image";
 }
 
-function isReasoningDetailObject(detail: unknown): detail is Record<string, unknown> {
-	return typeof detail === "object" && detail !== null && !Array.isArray(detail);
-}
-
-function hasValidCommonReasoningDetailFields(candidate: Record<string, unknown>): boolean {
-	return (
-		(candidate.id === undefined || candidate.id === null || typeof candidate.id === "string") &&
-		(candidate.format === undefined || typeof candidate.format === "string") &&
-		(candidate.index === undefined || typeof candidate.index === "number")
-	);
-}
-
-function isOpenAIReasoningDetail(detail: unknown): detail is OpenAIReasoningDetail {
-	if (!isReasoningDetailObject(detail) || !hasValidCommonReasoningDetailFields(detail)) {
-		return false;
-	}
-	switch (detail.type) {
-		case "reasoning.summary":
-			return typeof detail.summary === "string";
-		case "reasoning.encrypted":
-			return typeof detail.data === "string";
-		case "reasoning.text":
-			return (
-				typeof detail.text === "string" &&
-				(detail.signature === undefined || detail.signature === null || typeof detail.signature === "string")
-			);
-		default:
-			return false;
-	}
-}
-
 // 注：本 Api 专属选项 = 通用 StreamOptions + toolChoice + reasoningEffort（思考强度）+ thinkingBudgets。
 export interface OpenAICompletionsOptions extends StreamOptions {
 	toolChoice?: OpenAI.Chat.Completions.ChatCompletionToolChoiceOption;
@@ -221,94 +201,10 @@ type KimiToolSystemMessageParam = {
 	tools: OpenAI.Chat.Completions.ChatCompletionTool[];
 };
 
-type OpenAIReasoningDetailBase = Record<string, JsonValue> & {
-	id?: string | null;
-	format?: string;
-	index?: number;
-};
-
-type OpenAIReasoningSummaryDetail = OpenAIReasoningDetailBase & {
-	type: "reasoning.summary";
-	summary: string;
-};
-
-type OpenAIEncryptedReasoningDetail = OpenAIReasoningDetailBase & {
-	type: "reasoning.encrypted";
-	data: string;
-};
-
-type OpenAIReasoningTextDetail = OpenAIReasoningDetailBase & {
-	type: "reasoning.text";
-	text: string;
-	signature?: string | null;
-};
-
-type OpenAIReasoningDetail = OpenAIReasoningSummaryDetail | OpenAIEncryptedReasoningDetail | OpenAIReasoningTextDetail;
-
-function parseOpenAIReasoningDetails(signature: string | undefined): OpenAIReasoningDetail[] | undefined {
-	if (!signature) return undefined;
-	try {
-		const parsed = JSON.parse(signature) as unknown;
-		return Array.isArray(parsed) && parsed.length > 0 && parsed.every(isOpenAIReasoningDetail) ? parsed : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function parseLegacyEncryptedReasoningDetail(
-	signature: string | undefined,
-): OpenAIEncryptedReasoningDetail | undefined {
-	if (!signature) return undefined;
-	try {
-		const parsed = JSON.parse(signature) as unknown;
-		return isOpenAIReasoningDetail(parsed) &&
-			parsed.type === "reasoning.encrypted" &&
-			typeof parsed.id === "string" &&
-			parsed.id.length > 0 &&
-			parsed.data.length > 0
-			? parsed
-			: undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function fillMissingCommonReasoningDetailFields(
-	target: OpenAIReasoningDetailBase,
-	source: OpenAIReasoningDetail,
-): void {
-	target.id ??= source.id;
-	target.format ||= source.format;
-	target.index ??= source.index;
-}
-
-function appendOpenAIReasoningDetail(details: OpenAIReasoningDetail[], detail: OpenAIReasoningDetail): void {
-	const lastDetail = details[details.length - 1];
-	if (detail.type === "reasoning.text" && lastDetail?.type === "reasoning.text") {
-		lastDetail.text += detail.text;
-		lastDetail.signature ||= detail.signature;
-		fillMissingCommonReasoningDetailFields(lastDetail, detail);
-		return;
-	}
-	if (detail.type === "reasoning.summary" && lastDetail?.type === "reasoning.summary") {
-		lastDetail.summary += detail.summary;
-		fillMissingCommonReasoningDetailFields(lastDetail, detail);
-		return;
-	}
-	details.push({ ...detail });
-}
-
-const OPENAI_COMPLETIONS_REASONING_FIELDS = ["reasoning", "reasoning_content", "reasoning_text"] as const;
-
-type OpenAICompletionsReasoningField = (typeof OPENAI_COMPLETIONS_REASONING_FIELDS)[number];
-
-function isOpenAICompletionsReasoningField(field: string): field is OpenAICompletionsReasoningField {
-	return OPENAI_COMPLETIONS_REASONING_FIELDS.includes(field as OpenAICompletionsReasoningField);
-}
-
 type ChatCompletionAssistantMessageParamWithReasoning = ChatCompletionAssistantMessageParam &
 	Partial<Record<OpenAICompletionsReasoningField, string>> & {
 		reasoning_details?: JsonValue[];
+		reasoning_opaque?: string;
 	};
 
 type ChatCompletionTextPartWithCacheControl = ChatCompletionContentPartText & {
@@ -368,13 +264,24 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			timestamp: Date.now(),
 		};
 
-		// `reasoning_details` are replay metadata, not user-visible stream deltas.
+		// `reasoning_details` and `reasoning_opaque` are replay metadata, not user-visible stream deltas.
 		// Keep them in memory during streaming and serialize once when the block is finalized.
 		// 译：reasoning_details 是用于回放的元数据，不是给用户看的流式增量。流式期间先放内存，块结束时一次性序列化。
 		let streamedReasoningDetails: OpenAIReasoningDetail[] | undefined;
-		const applyStreamedReasoningDetails = (block: ThinkingContent): void => {
+		let streamedReasoningField: OpenAICompletionsReasoningField | undefined;
+		// Copilot sends one opaque value per reasoning segment; like its VS Code client, the latest one is
+		// replayed with the concatenated reasoning text.
+		let streamedReasoningOpaque: string | undefined;
+		// Without either, the block keeps the reasoning field name it was created with.
+		const applyStreamedReplayData = (block: ThinkingContent): void => {
 			if (streamedReasoningDetails !== undefined) {
-				block.thinkingSignature = JSON.stringify(streamedReasoningDetails);
+				block.thinkingSignature = encodeThinkingSignature({ kind: "details", details: streamedReasoningDetails });
+			} else if (streamedReasoningOpaque !== undefined) {
+				block.thinkingSignature = encodeThinkingSignature({
+					kind: "opaque",
+					field: streamedReasoningField,
+					opaque: streamedReasoningOpaque,
+				});
 			}
 		};
 
@@ -508,7 +415,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 						partial: output,
 					});
 				} else if (block.type === "thinking") {
-					applyStreamedReasoningDetails(block);
+					applyStreamedReplayData(block);
 					stream.push({
 						type: "thinking_end",
 						contentIndex,
@@ -696,10 +603,9 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 					// 译：先处理思考再处理正文：有些代理（如 LiteLLM）会把思考和回答合并进同一个 delta，而思考块必须排在文本块之前。
 					// 译：有的端点把思考放在 reasoning_content（llama.cpp），有的放在 reasoning（其他 OpenAI 兼容端点）。
 					// 译：只取第一个非空的思考字段，避免重复（例如 chutes.ai 会同时返回内容相同的 reasoning_content 和 reasoning）。
-					const reasoningFields = ["reasoning_content", "reasoning", "reasoning_text"];
 					const deltaFields = choice.delta as Record<string, unknown>;
-					let foundReasoningField: string | null = null;
-					for (const field of reasoningFields) {
+					let foundReasoningField: OpenAICompletionsReasoningField | null = null;
+					for (const field of OPENAI_COMPLETIONS_REASONING_FIELDS) {
 						const value = deltaFields[field];
 						if (typeof value === "string" && value.length > 0) {
 							foundReasoningField = field;
@@ -715,6 +621,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 								model.provider === "opencode-go" && foundReasoningField === "reasoning"
 									? "reasoning_content"
 									: foundReasoningField;
+							streamedReasoningField = thinkingSignature;
 							const block = ensureThinkingBlock(thinkingSignature);
 							block.thinking += delta;
 							stream.push({
@@ -726,17 +633,19 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 						}
 					}
 
+					const reasoningOpaque = deltaFields.reasoning_opaque;
+					if (typeof reasoningOpaque === "string" && reasoningOpaque.length > 0) {
+						ensureThinkingBlock("");
+						streamedReasoningOpaque = reasoningOpaque;
+					}
+
 					const reasoningDetails = (choice.delta as { reasoning_details?: unknown }).reasoning_details;
 					if (Array.isArray(reasoningDetails)) {
 						for (const detail of reasoningDetails) {
 							if (!isOpenAIReasoningDetail(detail)) continue;
 							ensureThinkingBlock("");
 							streamedReasoningDetails ??= [];
-							// Keep provider replay data in the existing signature slot. OpenRouter streams
-							// reasoning_details as deltas: consecutive text/summary deltas are merged into
-							// logical entries, while encrypted entries remain opaque and discrete.
-							// 译：把服务方的回放数据放进现有的 signature 槽位。OpenRouter 以增量形式流式发送 reasoning_details：
-							// 译：连续的 text/summary 增量合并成逻辑条目，加密条目保持不透明、各自独立。
+							// 注：OpenRouter 的 text/summary 增量可合并，加密条目保持独立，收齐后写入思考签名供回放。
 							appendOpenAIReasoningDetail(streamedReasoningDetails, detail);
 						}
 					}
@@ -838,7 +747,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 		} catch (error) {
 			for (const block of output.content) {
 				if (block.type === "thinking") {
-					applyStreamedReasoningDetails(block);
+					applyStreamedReplayData(block);
 				}
 			}
 			// 注：===== 失败路径 =====：已流出的内容保留在 output 里，stopReason 定为 aborted 或 error，
@@ -1499,14 +1408,7 @@ export function convertMessages(
 
 			const thinkingBlocks = msg.content.filter(isThinkingContentBlock);
 			const toolCalls = msg.content.filter(isToolCallBlock);
-			const signedReasoningDetails = thinkingBlocks
-				.map((block) => parseOpenAIReasoningDetails(block.thinkingSignature))
-				.find((details) => details !== undefined);
-			const legacyReasoningDetails = toolCalls
-				.map((toolCall) => parseLegacyEncryptedReasoningDetail(toolCall.thoughtSignature))
-				.filter((detail): detail is OpenAIEncryptedReasoningDetail => detail !== undefined);
-			const preservedReasoningDetails =
-				signedReasoningDetails ?? (legacyReasoningDetails.length > 0 ? legacyReasoningDetails : undefined);
+			const reasoningReplay = resolveReasoningReplay(thinkingBlocks, toolCalls);
 
 			const nonEmptyThinkingBlocks = thinkingBlocks.filter((block) => block.thinking.trim().length > 0);
 			if (nonEmptyThinkingBlocks.length > 0) {
@@ -1531,16 +1433,14 @@ export function convertMessages(
 
 					// reasoning_details is the structured alternative to a raw reasoning field.
 					// 译：reasoning_details 是原始 reasoning 字段的结构化替代方案。
-					if (!preservedReasoningDetails) {
-						// Use the signature from the first thinking block if available (for llama.cpp server + gpt-oss)
-						// 译：如有，使用第一个思考块的 signature（用于 llama.cpp server + gpt-oss）。
-						// 注：signature 就是流式时记下的字段名。这里用它把思考原样塞回同名字段，DeepSeek 等服务要求回传 reasoning_content。
-						let signature = nonEmptyThinkingBlocks[0].thinkingSignature;
-						if (model.provider === "opencode-go" && signature === "reasoning") {
-							signature = "reasoning_content";
+					if (reasoningReplay?.kind !== "details") {
+						// 注：从回放签名取出原始字段名，DeepSeek 等服务要求回传 reasoning_content。
+						let field = reasoningReplay?.field;
+						if (model.provider === "opencode-go" && field === "reasoning") {
+							field = "reasoning_content";
 						}
-						if (signature && isOpenAICompletionsReasoningField(signature)) {
-							assistantMsg[signature] = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
+						if (field) {
+							assistantMsg[field] = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
 						}
 					}
 				}
@@ -1578,8 +1478,10 @@ export function convertMessages(
 					};
 				});
 			}
-			if (preservedReasoningDetails) {
-				assistantMsg.reasoning_details = preservedReasoningDetails;
+			if (reasoningReplay?.kind === "details") {
+				assistantMsg.reasoning_details = reasoningReplay.details;
+			} else if (reasoningReplay?.kind === "opaque") {
+				assistantMsg.reasoning_opaque = reasoningReplay.opaque;
 			}
 			if (
 				compat.requiresReasoningContentOnAssistantMessages &&
@@ -1692,6 +1594,28 @@ export function convertMessages(
 		),
 	);
 	return params;
+}
+
+/**
+ * The reasoning replay data of one assistant message: the first `reasoning_details` (or, for older sessions, the
+ * encrypted details on its tool calls), else the latest Copilot `reasoning_opaque`, else the reasoning field of
+ * the first thinking block with text.
+ */
+function resolveReasoningReplay(
+	thinkingBlocks: ThinkingContent[],
+	toolCalls: ToolCall[],
+): CompletionsThinkingSignature | undefined {
+	const signatures = thinkingBlocks.map((block) => decodeThinkingSignature(block.thinkingSignature));
+	const details = signatures.find((signature) => signature?.kind === "details");
+	if (details) return details;
+	const legacyDetails = toolCalls
+		.map((toolCall) => decodeLegacyToolCallReasoningDetail(toolCall.thoughtSignature))
+		.filter((detail) => detail !== undefined);
+	if (legacyDetails.length > 0) return { kind: "details", details: legacyDetails };
+	const opaque = signatures.findLast((signature) => signature?.kind === "opaque");
+	if (opaque) return opaque;
+	const firstWithText = signatures[thinkingBlocks.findIndex((block) => block.thinking.trim().length > 0)];
+	return firstWithText?.kind === "field" ? firstWithText : undefined;
 }
 
 // 注：pi 的 Tool（JSON Schema 参数）→ OpenAI tools。普通工具走 function；声明了 grammar 且服务支持时走 custom 工具（可跳过）。
@@ -1959,7 +1883,10 @@ function getCompat(model: Model<"openai-completions">): ResolvedOpenAICompletion
 		requiresReasoningContentOnAssistantMessages:
 			model.compat.requiresReasoningContentOnAssistantMessages ??
 			detected.requiresReasoningContentOnAssistantMessages,
-		thinkingFormat: model.compat.thinkingFormat ?? detected.thinkingFormat,
+		thinkingFormat:
+			model.compat.thinkingFormat === "ant-ling"
+				? "deepseek"
+				: (model.compat.thinkingFormat ?? detected.thinkingFormat),
 		openRouterRouting: model.compat.openRouterRouting ?? {},
 		vercelGatewayRouting: model.compat.vercelGatewayRouting ?? detected.vercelGatewayRouting,
 		chatTemplateKwargs: model.compat.chatTemplateKwargs ?? detected.chatTemplateKwargs,

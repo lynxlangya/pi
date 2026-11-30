@@ -4,13 +4,15 @@
 
 import type { Context } from "../context/index.ts";
 import type { Snapshot } from "../contracts/internal.ts";
-import { snapshotArguments } from "../contracts/internal.ts";
+import { queryArguments } from "../contracts/internal.ts";
 import { ChordError } from "../data/index.ts";
 import { asChordError, waitingFor } from "../data/internal.ts";
 import type { JsonValue } from "../json.ts";
-import type { Dependent } from "../state/internal.ts";
-import { LiveQuery, type LiveShape } from "../store/live-query.ts";
+import type { Batch, Dependent, FramedOwner } from "../state/internal.ts";
+import { LiveQuery } from "../store/live-query.ts";
 import type { ReadSite } from "../store/open-query.ts";
+import type { LiveShape } from "../store/shared-read.ts";
+import type { ChordStore } from "../store/store.ts";
 import { type Blocked, type Parking, waitingOn } from "./dependencies.ts";
 import type { AnyHost } from "./host.ts";
 import { List, type ListMemory } from "./list.ts";
@@ -22,6 +24,9 @@ import { resolveWatchable } from "./reference.ts";
 /** Every reader has a value: the shared answer. */
 const READY: Parking = { kind: "ready" };
 
+/** What a check its attempt gave up on ends with: nobody reads it (the attempt checks again). */
+const SUPERSEDED: Parking = { kind: "parked", shown: LOADING, firstPass: false, cause: undefined };
+
 /**
  * Opens each of `readers` in turn (slice 14 §3.2), named to `long` as `label` while its first run is awaited, as one
  * step of a parked attempt (or of an admission): ready once all have values; else parked on the first that is not,
@@ -29,7 +34,8 @@ const READY: Parking = { kind: "ready" };
  * a read it waits on; or broken (its own code). Parked, it says why (`cause`), as a parked dependency does: an
  * admission parked on a read is its attempt's first check, which a reload's report waits for. A reader that is not
  * ready is followed by `wake` from then on: its next adoption (its table ready, a good run after a failed one)
- * checks again.
+ * checks again. A check whose `current` says it was given up on (its attempt's holders let go meanwhile) stops before
+ * the next reader.
  */
 export async function openReaders(
 	readers: readonly Reader[],
@@ -37,10 +43,13 @@ export async function openReaders(
 	long: Blocked,
 	label: string,
 	context: Context,
+	current?: () => boolean,
 ): Promise<Parking> {
 	for (const reader of readers) {
 		long.blockedBy({ label, state: "loading" });
 		const opened = await reader.open(context);
+		// A check its attempt gave up on meanwhile (`current`) installs no wake and opens no further reader.
+		if (current?.() === false) return SUPERSEDED;
 		if (opened.kind === "ready") continue;
 		reader.source.dependents.add(wake);
 		if (opened.kind === "loading") {
@@ -72,7 +81,7 @@ export function namedBuilders(label: string, builders: unknown): NamedBuilder[] 
 	return Object.entries(builders).map(([name, entry]) => {
 		const [schema, builder]: readonly unknown[] = Array.isArray(entry) ? entry : [undefined, entry];
 		if (typeof builder !== "function") throw new Error(`${label}: self.queries: "${name}" has no builder`);
-		const args = schema === undefined ? undefined : snapshotArguments(schema, `${label}: query "${name}": args`);
+		const args = schema === undefined ? undefined : queryArguments(schema, `${label}: query "${name}": args`);
 		// The builder is plugin code: what it returns is checked when a read opens.
 		return { name, builder: builder as (args: unknown) => unknown, args };
 	});
@@ -87,7 +96,7 @@ export function firstOf(label: string, declaration: string, options: unknown): n
 	return first as number;
 }
 
-/** Checks a list's name (non-empty, once per object: its bookmarks are kept by it) and remembers it in `listed`. */
+/** Checks a list's name (non-empty, once per object: its end is kept by it) and remembers it in `listed`. */
 export function listName(label: string, name: unknown, listed: Set<string>): string {
 	if (typeof name !== "string" || name === "") throw new Error(`${label}: self.list: a list has a name`);
 	if (listed.has(name)) throw new Error(`${label}: list "${name}" is declared twice`);
@@ -139,12 +148,36 @@ export type ReaderSite = {
  */
 export function readerSite(host: AnyHost, label: string, wake: () => void): ReaderSite {
 	if (host.store === undefined) throw new Error(`${label}: reading a named query needs a store`);
-	return {
-		site: { store: host.store, batch: host.batch },
-		label,
-		report: (query, error) => host.report({ kind: "query_failed", object: label, query, error }),
-		wake,
-	};
+	return new HostReaderSite(host, host.store, label, wake);
+}
+
+/**
+ * A reader site as a class that is its own read site (`site` returns it): an object for the site, one for the reader
+ * site and a report closure with its context cost 200 B per reader (an attempt makes one per declaration), this 56 B.
+ */
+class HostReaderSite implements ReaderSite, ReadSite {
+	readonly store: ChordStore;
+	readonly batch: Batch;
+	readonly label: string;
+	readonly wake: () => void;
+	readonly #host: AnyHost;
+
+	constructor(host: AnyHost, store: ChordStore, label: string, wake: () => void) {
+		this.#host = host;
+		this.store = store;
+		this.batch = host.batch;
+		this.label = label;
+		this.wake = wake;
+	}
+
+	/** It is its own read site. */
+	get site(): ReadSite {
+		return this;
+	}
+
+	report(query: string, error: unknown): void {
+		this.#host.report({ kind: "query_failed", object: this.label, query, error });
+	}
 }
 
 /** The reader of `self.liveQuery(query, args, range)`: its value the first `range.first` rows as `{ rows, more }`. */
@@ -172,20 +205,25 @@ export function liveReader(
 	shape: LiveShape,
 ): { readonly reader: Reader; readonly source: LiveQuery } {
 	const given = givenQuery(at, declaration, query, args);
-	const source = new LiveQuery(at.site, ownerOf(at, given), shape);
+	const source = new LiveQuery(at.site, new ReaderOwner(at, given), shape);
 	return { reader: new Reader(given, source, at.wake), source };
 }
 
-/** The reader of `self.list(name, [[query, args]], { first })`; `memory` is what the object keeps of the list. */
+/**
+ * The reader of `self.list(name, [[query, args]], { first })`; `memory` is what the object keeps of the list, which a
+ * pause forgets only while `serving` (its attempt is not sealed: a restart's successor reads it).
+ */
 export function listReader(
 	at: ReaderSite,
 	name: string,
 	source: readonly [unknown, unknown],
 	first: number,
-	memory: ListMemory,
+	memory: { memory: ListMemory },
+	serving: () => boolean,
 ): { readonly reader: Reader; readonly list: List } {
 	const given = givenQuery(at, `list "${name}"`, source[0], source[1]);
-	const list = new List(at.site, ownerOf(at, given), first, memory);
+	const kept = { name, first, memory, serving };
+	const list = new List(at.site, new ReaderOwner(at, given), given.handle, kept);
 	return { reader: new Reader(given, list, at.wake), list };
 }
 
@@ -201,7 +239,22 @@ function givenQuery(at: ReaderSite, declaration: string, query: unknown, args: u
 	return new GivenQuery(query, given, at.site.batch);
 }
 
-/** Who a reader's source belongs to: its object, reporting failures under the query's name. */
-function ownerOf(at: ReaderSite, given: GivenQuery): { readonly label: string; report(error: unknown): void } {
-	return { label: at.label, report: (error) => at.report(given.handle.label, error) };
+/**
+ * Who a reader's source belongs to: its object, reporting failures under the query's name. A class: an object with a
+ * closure and its context cost 144 B per reader, this 40 B (the hold-memory bench's live query).
+ */
+class ReaderOwner implements FramedOwner {
+	readonly label: string;
+	readonly #at: ReaderSite;
+	readonly #given: GivenQuery;
+
+	constructor(at: ReaderSite, given: GivenQuery) {
+		this.label = at.label;
+		this.#at = at;
+		this.#given = given;
+	}
+
+	report(error: unknown): void {
+		this.#at.report(this.#given.handle.label, error);
+	}
 }
