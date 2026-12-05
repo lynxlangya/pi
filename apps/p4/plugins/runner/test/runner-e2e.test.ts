@@ -22,9 +22,24 @@ import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/p4/v1";
 import { type PluginScript, processLock, ServerRuntime, WorkerRunners } from "@earendil-works/p4/v1/server";
 import { type TestServer, testServer } from "@earendil-works/p4/v1/testing";
 import { Probe } from "../../../test/plugins/probe/contract.ts";
-import { ANN, alive, constantContract, constantPlugin, letIn, PROBE } from "../../../test/support.ts";
+import {
+	AGENTS_PROBE,
+	ANN,
+	alive,
+	constantContract,
+	constantPlugin,
+	letIn,
+	PROBE,
+	WITHOUT_SESSIONS,
+} from "../../../test/support.ts";
 import { eventually, within } from "../../../test/until.ts";
 import { GRACE_MS } from "../worker-process.ts";
+
+/**
+ * The guard of a case whose work is builds, CPU-bound: each of these reloads the runner (an edit, a build, an apply):
+ * 3-4 s alone, up to 116 s in the gates (ERNDL-1516; ERNDL-1515 would cut the work). A hang still fails it.
+ */
+const BUILDS = { timeout: 600_000 };
 
 /** The runner plugin's name, as its dirty mark names it. */
 const RUNNER = "@earendil-works/p4-runner";
@@ -57,7 +72,10 @@ async function editableServer(): Promise<EditableServer> {
 	const dataDir = await mkdtemp(join(tmpdir(), "p4-e2e-"));
 	const builtIn = join(dataDir, "builtin");
 	await cp(BUILT_IN, builtIn, { recursive: true, filter: (path) => basename(path) !== "test" });
-	running = await testServer({ dataDir, builtIn, plugins: [PROBE] }, context);
+	running = await testServer(
+		{ dataDir, builtIn, plugins: [PROBE, AGENTS_PROBE], leaveOut: WITHOUT_SESSIONS },
+		context,
+	);
 	return { t: running, builtIn };
 }
 
@@ -85,7 +103,7 @@ async function reloadRunner(
 	await until(
 		t.plugins,
 		(marks) => marks.dirty.includes(RUNNER) && marked(marks),
-		within("the runner's edit marked", context, 10_000),
+		within("the runner's edit marked", context),
 	);
 	const result = await t.apply(context);
 	assert.equal(result.stopped, undefined);
@@ -93,124 +111,151 @@ async function reloadRunner(
 	const runner = await until(
 		await t.host.registry(WorkerRunners, context),
 		(now) => now !== undefined && now !== before,
-		within("the new runner", context, 10_000),
+		within("the new runner", context),
 	);
 	if (runner === undefined) return assert.fail("no runner");
 	return runner;
 }
 
 describe("a reload of the runner plugin", () => {
-	it("a held session comes back on a new worker, its holder's reference working again without a retry", async () => {
-		const editable = await editableServer();
-		const { t } = editable;
-		const { client, id } = await oneSession(t);
-		const held = await client.get(Probe, { session: id }, context);
-		const pid = held.pid.value;
-		await reloadRunner(editable);
-		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context, 10_000));
-		assert.ok(!alive(pid), "the old runner stopped its worker");
-		assert.ok(alive(held.pid.value), "the holder's reference reaches the new worker");
-		// A call on the same reference reaches the new worker.
-		await held.busy(0, context);
-		assert.deepEqual(t.errors, []);
-	});
-
-	it("a first hold whose start the old runner took before it was withdrawn starts on the new runner (Astra B4)", async () => {
-		const editable = await editableServer();
-		const { t } = editable;
-		const runtime = (await t.host.registry(ServerRuntime, context)).value;
-		const scripts = runtime.workerScripts;
-		const read = Promise.withResolvers<void>();
-		const gate = Promise.withResolvers<void>();
-		let first = true;
-		// The old runner's start reads the scripts and waits there until the runner was replaced.
-		runtime.workerScripts = async (ctx): Promise<readonly PluginScript[]> => {
-			const current = await scripts(ctx);
-			if (first) {
-				first = false;
-				read.resolve();
-				await gate.promise;
-			}
-			return current;
-		};
-		const { client, id } = await oneSession(t);
-		const holding = client.get(Probe, { session: id }, context);
-		await read.promise;
-		try {
+	it(
+		"a held session comes back on a new worker, its holder's reference working again without a retry",
+		BUILDS,
+		async () => {
+			const editable = await editableServer();
+			const { t } = editable;
+			const { client, id } = await oneSession(t);
+			const held = await client.get(Probe, { session: id }, context);
+			const pid = held.pid.value;
 			await reloadRunner(editable);
-		} finally {
-			gate.resolve();
-		}
-		const held = await holding;
-		assert.equal(held.state.value.kind, "live");
-		await held.busy(0, context);
-		assert.deepEqual(t.errors, []);
-	});
+			await until(held.pid, (now) => now !== pid, within("the new worker's pid", context));
+			assert.ok(!alive(pid), "the old runner stopped its worker");
+			assert.ok(alive(held.pid.value), "the holder's reference reaches the new worker");
+			// A call on the same reference reaches the new worker.
+			await held.busy(0, context);
+			assert.deepEqual(t.errors, []);
+		},
+	);
 
-	it("a hold whose worker the old runner stopped before its handshake comes back on the new runner", async () => {
-		const editable = await editableServer();
-		const { t } = editable;
-		const { client, id } = await oneSession(t);
-		// The session's lock held (the runner names it): its worker forks and waits for it, before it greets the server.
-		const lock = await processLock(`p4-session:${join(t.dataDir, "workers", id)}`, context);
-		const holding = client.get(Probe, { session: id }, context);
-		holding.catch(() => {});
-		try {
-			await eventually(
-				() => t.workers(context),
-				(workers) => workers[id]?.status === "starting",
+	it(
+		"a first hold whose start the old runner took before it was withdrawn starts on the new runner (Astra B4)",
+		BUILDS,
+		async () => {
+			const editable = await editableServer();
+			const { t } = editable;
+			const runtime = (await t.host.registry(ServerRuntime, context)).value;
+			const scripts = runtime.workerScripts;
+			const read = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			let first = true;
+			// The old runner's start reads the scripts and waits there until the runner was replaced.
+			runtime.workerScripts = async (ctx): Promise<readonly PluginScript[]> => {
+				const current = await scripts(ctx);
+				if (first) {
+					first = false;
+					read.resolve();
+					await gate.promise;
+				}
+				return current;
+			};
+			const { client, id } = await oneSession(t);
+			// A hold, not a get: the get's ready deadline (the host's 60 s) would race the reload's build under load.
+			const held = client.hold(Probe, { session: id }, context);
+			await read.promise;
+			try {
+				await reloadRunner(editable);
+			} finally {
+				gate.resolve();
+			}
+			await until(
+				held.state,
+				(state) => state.kind === "live",
+				within("the holder live on the new runner", context),
 			);
-			const runner = await reloadRunner(editable);
-			await eventually(
-				() => runner.state(),
-				(state) => state[id]?.status === "starting",
-			);
-		} finally {
-			await lock.release();
-		}
-		const held = await holding;
-		assert.equal(held.state.value.kind, "live");
-		await held.busy(0, context);
-	});
+			await held.busy(0, context);
+			assert.deepEqual(t.errors, []);
+		},
+	);
 
-	it("an apply that also changes a worker plugin leaves the new runner's worker on the new worker scripts", async () => {
-		const editable = await editableServer();
-		const { t } = editable;
-		// A plugin of the user's root written after the start: an apply discovers it.
-		await writeFile(join(t.userRoot, `${MARKED}.worker.ts`), constantPlugin(MARKED, "1"));
-		await until(t.plugins, ({ set }) => set, within("the new plugin marked", context, 10_000));
-		assert.equal((await t.apply(context)).stopped, undefined);
-		const { client, id } = await oneSession(t);
-		const held = await client.get(Marked, { session: id }, context);
-		assert.equal(held.value.value, "1");
-		await writeFile(join(t.userRoot, `${MARKED}.worker.ts`), constantPlugin(MARKED, "2"));
-		await reloadRunner(editable, ({ dirty }) => dirty.includes(MARKED));
-		await until(held.value, (value) => value === "2", within("the new worker script's value", context, 10_000));
-	});
+	it(
+		"a hold whose worker the old runner stopped before its handshake comes back on the new runner",
+		BUILDS,
+		async () => {
+			const editable = await editableServer();
+			const { t } = editable;
+			const { client, id } = await oneSession(t);
+			// The session's lock held (the runner names it): its worker forks and waits for it, before it greets the server.
+			const lock = await processLock(`p4-session:${join(t.dataDir, "workers", id)}`, context);
+			// A hold, not a get: the get's ready deadline (the host's 60 s) would race the reload's build under load.
+			const held = client.hold(Probe, { session: id }, context);
+			try {
+				await eventually(
+					() => t.workers(context),
+					(workers) => workers[id]?.status === "starting",
+				);
+				const runner = await reloadRunner(editable);
+				await eventually(
+					() => runner.state(),
+					(state) => state[id]?.status === "starting",
+				);
+			} finally {
+				await lock.release();
+			}
+			await until(
+				held.state,
+				(state) => state.kind === "live",
+				within("the holder live on the new runner", context),
+			);
+			await held.busy(0, context);
+		},
+	);
+
+	it(
+		"an apply that also changes a worker plugin leaves the new runner's worker on the new worker scripts",
+		BUILDS,
+		async () => {
+			const editable = await editableServer();
+			const { t } = editable;
+			// A plugin of the user's root written after the start: an apply discovers it.
+			await writeFile(join(t.userRoot, `${MARKED}.worker.ts`), constantPlugin(MARKED, "1"));
+			await until(t.plugins, ({ set }) => set, within("the new plugin marked", context));
+			assert.equal((await t.apply(context)).stopped, undefined);
+			const { client, id } = await oneSession(t);
+			const held = await client.get(Marked, { session: id }, context);
+			assert.equal(held.value.value, "1");
+			await writeFile(join(t.userRoot, `${MARKED}.worker.ts`), constantPlugin(MARKED, "2"));
+			await reloadRunner(editable, ({ dirty }) => dirty.includes(MARKED));
+			await until(held.value, (value) => value === "2", within("the new worker script's value", context));
+		},
+	);
 });
 
 describe("a reload of the runner plugin after a crash", () => {
 	// Astra, ERNDL-1295 review round 2 (must 1): the old runner's failures went with it, and the new runner knew none:
 	// the crashed session's holder stayed failed.
-	it("recovers the crashed held session on the new runner: its holder's reference works without a retry", async () => {
-		const editable = await editableServer();
-		const { t } = editable;
-		const { client, id } = await oneSession(t);
-		const held = await client.get(Probe, { session: id }, context);
-		const pid = held.pid.value;
-		const old = (await t.host.registry(WorkerRunners, context)).value ?? assert.fail("no runner");
-		await held.crash(context);
-		await eventually(
-			() => old.state(),
-			(state) => state[id]?.status === "failed",
-		);
-		await until(held.state, (state) => state.kind === "failed", within("the crash seen", context, 10_000));
-		await reloadRunner(editable);
-		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context, 10_000));
-		await held.busy(0, context);
-	});
+	it(
+		"recovers the crashed held session on the new runner: its holder's reference works without a retry",
+		BUILDS,
+		async () => {
+			const editable = await editableServer();
+			const { t } = editable;
+			const { client, id } = await oneSession(t);
+			const held = await client.get(Probe, { session: id }, context);
+			const pid = held.pid.value;
+			const old = (await t.host.registry(WorkerRunners, context)).value ?? assert.fail("no runner");
+			await held.crash(context);
+			await eventually(
+				() => old.state(),
+				(state) => state[id]?.status === "failed",
+			);
+			await until(held.state, (state) => state.kind === "failed", within("the crash seen", context));
+			await reloadRunner(editable);
+			await until(held.pid, (now) => now !== pid, within("the new worker's pid", context));
+			await held.busy(0, context);
+		},
+	);
 
-	it("keeps a session stopped after its crash stopped through the replacement, until retry", async () => {
+	it("keeps a session stopped after its crash stopped through the replacement, until retry", BUILDS, async () => {
 		const editable = await editableServer();
 		const { t } = editable;
 		const { client, id } = await oneSession(t);
@@ -228,7 +273,7 @@ describe("a reload of the runner plugin after a crash", () => {
 		assert.ok(held.state.value.kind === "failed" && /suspended/.test(held.state.value.cause.error.message));
 		assert.equal(next.state()[id], undefined, "the new runner started nothing");
 		next.retry(id);
-		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context, 10_000));
+		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context));
 	});
 });
 
@@ -236,7 +281,7 @@ describe("a server's close", () => {
 	// clean-runner round 6 (Opus M1): the host closed the workers' links before the runner's stop, the lost link armed a
 	// kill as a crash, and the stop that followed was swallowed: every live worker was reported crashed at every close.
 	it("stops its live workers cleanly: none is reported as a crash", async () => {
-		const t = await testServer({ plugins: [PROBE] }, context);
+		const t = await testServer({ plugins: [PROBE, AGENTS_PROBE], leaveOut: WITHOUT_SESSIONS }, context);
 		const { client, id } = await oneSession(t);
 		const held = await client.get(Probe, { session: id }, context);
 		const pid = held.pid.value;
@@ -257,7 +302,7 @@ describe("a server's close", () => {
 
 describe("a stop of a held session", () => {
 	it("keeps its worker stopped until retry; its holder's reference then reaches a new worker (Sol S6)", async () => {
-		const t = await testServer({ plugins: [PROBE] }, context);
+		const t = await testServer({ plugins: [PROBE, AGENTS_PROBE], leaveOut: WITHOUT_SESSIONS }, context);
 		running = t;
 		const { client, id } = await oneSession(t);
 		const held = await client.get(Probe, { session: id }, context);
@@ -266,16 +311,12 @@ describe("a stop of a held session", () => {
 		if (runner === undefined) return assert.fail("no runner");
 		await runner.stop(id);
 		assert.ok(!alive(pid), "the worker stopped");
-		const failed = await until(
-			held.state,
-			(state) => state.kind === "failed",
-			within("the hold failing", context, 10_000),
-		);
+		const failed = await until(held.state, (state) => state.kind === "failed", within("the hold failing", context));
 		assert.ok(failed.kind === "failed" && failed.cause.kind === "waiting");
 		assert.match(failed.cause.error.message, /suspended/);
 		assert.equal((await t.workers(context))[id], undefined, "nothing started it again");
 		runner.retry(id);
-		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context, 10_000));
+		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context));
 		await held.busy(0, context);
 	});
 });
@@ -284,24 +325,24 @@ describe("a rollout after a crash, and a stop that races a retry", () => {
 	// Astra M1, ERNDL-1295 review round 1: an apply recovers a crashed session (the route resolves it again for its
 	// holders), and never lifts a stop asked after the crash.
 	it("an apply after a crash starts the held session again: its holder's reference works without a retry", async () => {
-		const t = await testServer({ plugins: [PROBE] }, context);
+		const t = await testServer({ plugins: [PROBE, AGENTS_PROBE], leaveOut: WITHOUT_SESSIONS }, context);
 		running = t;
 		const { client, id } = await oneSession(t);
 		const held = await client.get(Probe, { session: id }, context);
 		const pid = held.pid.value;
 		await held.crash(context);
-		await until(held.state, (state) => state.kind === "failed", within("the crash seen", context, 10_000));
+		await until(held.state, (state) => state.kind === "failed", within("the crash seen", context));
 		await eventually(
 			() => t.workers(context),
 			(workers) => workers[id]?.status === "failed",
 		);
 		assert.equal((await t.apply(context)).stopped, undefined);
-		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context, 10_000));
+		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context));
 		await held.busy(0, context);
 	});
 
 	it("a stop after a crash stays in force through an apply, until retry", async () => {
-		const t = await testServer({ plugins: [PROBE] }, context);
+		const t = await testServer({ plugins: [PROBE, AGENTS_PROBE], leaveOut: WITHOUT_SESSIONS }, context);
 		running = t;
 		const { client, id } = await oneSession(t);
 		const held = await client.get(Probe, { session: id }, context);
@@ -316,20 +357,20 @@ describe("a rollout after a crash, and a stop that races a retry", () => {
 		await until(
 			held.state,
 			(state) => state.kind === "failed" && /suspended/.test(state.cause.error.message),
-			within("the hold suspended", context, 10_000),
+			within("the hold suspended", context),
 		);
 		assert.equal((await t.apply(context)).stopped, undefined);
 		assert.equal((await t.workers(context))[id], undefined, "the apply started nothing");
 		assert.equal(held.state.value.kind, "failed", "the hold stays suspended");
 		runner.retry(id);
-		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context, 10_000));
+		await until(held.pid, (now) => now !== pid, within("the new worker's pid", context));
 		await held.busy(0, context);
 	});
 
 	// Astra M2, ERNDL-1295 review round 1: the stop queued behind a start under way killed what that start forked after
 	// a retry had lifted the stop and the route had taken its link: the holder failed, nothing resolved it again.
 	it("a retry while a stop waits for a start under way leaves the holder live, without another retry", async () => {
-		const t = await testServer({ plugins: [PROBE] }, context);
+		const t = await testServer({ plugins: [PROBE, AGENTS_PROBE], leaveOut: WITHOUT_SESSIONS }, context);
 		running = t;
 		const { client, id } = await oneSession(t);
 		const runtime = (await t.host.registry(ServerRuntime, context)).value;
@@ -357,14 +398,14 @@ describe("a rollout after a crash, and a stop that races a retry", () => {
 		} finally {
 			release.resolve();
 		}
-		await until(holding.state, (state) => state.kind === "live", within("the holder live again", context, 10_000));
+		await until(holding.state, (state) => state.kind === "live", within("the holder live again", context));
 		await holding.busy(0, context);
 	});
 });
 
 describe("a wrap that adapts the link (the bridge)", () => {
 	it("a hold through it reaches the worker; released, the worker's idle exit is clean", async () => {
-		const t = await testServer({ plugins: [PROBE, BRIDGE] }, context);
+		const t = await testServer({ plugins: [PROBE, AGENTS_PROBE, BRIDGE], leaveOut: WITHOUT_SESSIONS }, context);
 		running = t;
 		const { client, id } = await oneSession(t);
 		const held = await client.get(Probe, { session: id }, context);
@@ -382,7 +423,7 @@ describe("a wrap that adapts the link (the bridge)", () => {
 	// exit, the bridge closed back from its close listener, and the close told then armed a kill of a process group that
 	// may be another process's by then.
 	it("an exit through it before its channel's close fails the session with the exit's reason, and arms no kill after it", async () => {
-		const t = await testServer({ plugins: [PROBE, BRIDGE] }, context);
+		const t = await testServer({ plugins: [PROBE, AGENTS_PROBE, BRIDGE], leaveOut: WITHOUT_SESSIONS }, context);
 		running = t;
 		const { client, id } = await oneSession(t);
 		const held = await client.get(Probe, { session: id }, context);
@@ -411,7 +452,7 @@ describe("a wrap that adapts the link (the bridge)", () => {
 	});
 
 	it("a stop asked while the start ran is a stop: the route refuses the bridged link, no failure", async () => {
-		const t = await testServer({ plugins: [PROBE, BRIDGE] }, context);
+		const t = await testServer({ plugins: [PROBE, AGENTS_PROBE, BRIDGE], leaveOut: WITHOUT_SESSIONS }, context);
 		running = t;
 		const { client, id } = await oneSession(t);
 		const runtime = (await t.host.registry(ServerRuntime, context)).value;
@@ -440,7 +481,7 @@ describe("a wrap that adapts the link (the bridge)", () => {
 		const failed = await until(
 			holding.state,
 			(state) => state.kind === "failed",
-			within("the hold suspended", context, 10_000),
+			within("the hold suspended", context),
 		);
 		assert.ok(failed.kind === "failed" && /suspended/.test(failed.cause.error.message));
 		assert.deepEqual(await t.workers(context), {}, "no failure, nothing running");

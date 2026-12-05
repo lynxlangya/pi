@@ -29,6 +29,7 @@ import { addressParam, HostData } from "../../../src/node/app/data.ts";
 import { AppInfo, type AppOptions } from "../../../src/node/app/index.ts";
 import { PluginWatcher } from "../../../src/node/plugins/watcher.ts";
 import { changesOf, flushed, rejection } from "../../support.ts";
+import { waitFor } from "../../wait-for.ts";
 import { send } from "../http/support.ts";
 import { holdPipe, readerHolds, untilHeld } from "../pipes.ts";
 import { gitRepository, writePlugin } from "../plugins/support.ts";
@@ -62,13 +63,13 @@ const MetaStore = local("test.meta-store", {
 /** A plugin keeping data about projects on the server: a document and table rows keyed by the project's address. */
 const META_PLUGIN: Readonly<Record<string, string>> = {
 	"server.ts": [
-		'import { arr, defineFacet, defineState, defineTable, eq, host, hostKind, local, method, obj, query, str } from "@test/app/v1";',
+		'import { arr, defineFacet, defineDocument, defineTable, eq, host, hostKind, local, method, obj, query, str } from "@test/app/v1";',
 		'const Project = hostKind("project", { id: str() });',
-		'const Meta = defineState("test.meta", { schema: obj({ title: str() }), version: 1, initial: () => ({ title: "" }), keyed: Project, persist: true, checkpointWhen: () => false });',
+		'const Meta = defineDocument("test.meta", { schema: obj({ title: str() }), version: 1, initial: () => ({ title: "" }), keyed: Project, persist: true, checkpointWhen: () => false });',
 		'const Labels = defineTable("test.labels", { version: 1, columns: { project: host(Project), label: str() }, key: ["project", "label"] });',
 		'const MetaStore = local("test.meta-store", { version: 1, params: {}, members: { set: method(obj({ id: str(), title: str(), label: str() })), get: method(str(), obj({ title: str(), labels: arr(str()) })) } });',
 		"export default defineFacet((h) => h.serve(MetaStore, (_params, self) => {",
-		"	const meta = self.state(Meta);",
+		"	const meta = self.document(Meta);",
 		"	const labels = self.table(Labels);",
 		"	return {",
 		"		set: async ({ id, title, label }, ctx) => { await self.tx(async (tx) => { (await tx.draft(meta, Project({ id }))).title = title; tx.put(labels, { project: Project({ id }), label }); }, ctx); return null; },",
@@ -255,7 +256,7 @@ describe("workers", () => {
 		notes.release();
 		members.release();
 		await app.close(context);
-	}, 60_000);
+	});
 
 	it("applies changes: builds the dirty plugins and rolls them out to the server, then the workers", async () => {
 		const { app, root } = await testApp({ plugins: { echo: { "server.ts": ECHO_SERVER } } });
@@ -318,7 +319,7 @@ describe("applying changes one after another", () => {
 		const edit = async (text: string): Promise<void> => {
 			const seen = marks.length;
 			await writeFile(join(root, "echo", "server.ts"), ECHO_SERVER.replace('"echo"', JSON.stringify(text)));
-			await vi.waitFor(() => expect(marks.length).toBeGreaterThan(seen), { timeout: 5_000 });
+			await waitFor(() => expect(marks.length).toBeGreaterThan(seen));
 		};
 		try {
 			await edit("v2");
@@ -352,16 +353,16 @@ describe("base code", () => {
 			['import { label } from "./helper.ts";'],
 			[
 				"await started.baseWatched;",
-				"console.log(label, started.plugins.state.value.base);",
+				"console.log(label, named());",
 				`await writeFile(${helper}, 'export const label = "v2";\\n');`,
-				"await until(true);",
+				'await until("helper.ts");',
 				`await writeFile(${helper}, 'export const label = "v1";\\n');`,
-				"await until(false);",
+				'await until("none");',
 				'console.log("marked and cleared");',
 			],
 		);
-		expect(stdout).toEqual(["v1 false", "marked and cleared"]);
-	}, 60_000);
+		expect(stdout).toEqual(["v1 none", "marked and cleared"]);
+	});
 
 	it("starts with an entry whose inactive optional import is missing: the import is left out, the rest compared", async () => {
 		const dir = await tempDir();
@@ -377,12 +378,12 @@ describe("base code", () => {
 				"await started.baseWatched;",
 				'console.log("started", label, errors.length);',
 				`await writeFile(${JSON.stringify(join(dir, "helper.ts"))}, 'export const label = "v2";\\n');`,
-				"await until(true);",
+				'await until("helper.ts");',
 				'console.log("marked");',
 			],
 		);
 		expect(stdout).toEqual(["started v1 0", "marked"]);
-	}, 60_000);
+	});
 
 	it("starts when the scan of its entry fails (a lazy import of a file it cannot parse): reported, not compared", async () => {
 		const dir = await tempDir();
@@ -397,7 +398,7 @@ describe("base code", () => {
 			],
 		);
 		expect(stdout).toEqual(["started 0", "scanned server_scan"]);
-	}, 60_000);
+	});
 
 	it.skipIf(process.platform !== "linux")(
 		"answers before the scan of its own code finished: the scan runs after the start",
@@ -420,7 +421,6 @@ describe("base code", () => {
 			);
 			expect(stdout).toEqual(["answered 200", "scanned"]);
 		},
-		60_000,
 	);
 
 	it.skipIf(process.platform !== "linux")(
@@ -447,12 +447,11 @@ describe("base code", () => {
 					'console.log("reader", holders() ? "left" : "gone");',
 					"closeSync(fd);",
 					"await started.baseWatched;",
-					'console.log("errors", errors.length, "base", started.plugins.state.value.base);',
+					'console.log("errors", errors.length, "base", named());',
 				],
 			);
-			expect(stdout).toEqual(["closed true", "http refused", "reader gone", "errors 0 base false"]);
+			expect(stdout).toEqual(["closed true", "http refused", "reader gone", "errors 0 base none"]);
 		},
-		60_000,
 	);
 
 	it("marks a file of its own code edited right after the start, before the scan read it (Node loaded the old)", async () => {
@@ -464,11 +463,11 @@ describe("base code", () => {
 			[
 				`await writeFile(${JSON.stringify(join(dir, "helper.ts"))}, 'export const label = "v2";\\n');`,
 				"await started.baseWatched;",
-				"console.log(label, started.plugins.state.value.base);",
+				"console.log(label, named());",
 			],
 		);
-		expect(stdout).toEqual(["v1 true"]);
-	}, 60_000);
+		expect(stdout).toEqual(["v1 helper.ts"]);
+	});
 
 	it("does not mark a file of its own code stamped in the future: compared by its bytes (Astra)", async () => {
 		const dir = await tempDir();
@@ -478,10 +477,10 @@ describe("base code", () => {
 		const stdout = await runStart(
 			dir,
 			['import { label } from "./helper.ts";'],
-			["await started.baseWatched;", "console.log(label, started.plugins.state.value.base);"],
+			["await started.baseWatched;", "console.log(label, named());"],
 		);
-		expect(stdout).toEqual(["v1 false"]);
-	}, 60_000);
+		expect(stdout).toEqual(["v1 none"]);
+	});
 
 	it("settles baseWatched only once the base bundles' records were compared (an edit right after the start)", async () => {
 		const dir = await tempDir();
@@ -505,7 +504,7 @@ describe("base code", () => {
 			try {
 				await app.baseWatched;
 				expect(edits).toBe(1);
-				expect(app.plugins.state.value.base).toBe(true);
+				expect(app.plugins.state.value.base).toEqual([realpathSync(worker.entry)]);
 			} finally {
 				await app.close(context);
 			}
@@ -532,12 +531,12 @@ describe("base code", () => {
 		for (const changed of changes) {
 			const { app } = await testApp({ base: [join(dir, "api"), join(dir, "start.ts")], workers: [worker] });
 			try {
-				expect(app.plugins.state.value.base).toBe(false);
+				expect(app.plugins.state.value.base).toEqual([]);
 				await writeFile(changed, await readFile(changed));
 				await new Promise((resolve) => setTimeout(resolve, 200));
-				expect(app.plugins.state.value.base).toBe(false);
+				expect(app.plugins.state.value.base).toEqual([]);
 				await writeFile(changed, "export const changed = 1;");
-				await vi.waitFor(() => expect(app.plugins.state.value.base).toBe(true), { timeout: 5_000 });
+				await waitFor(() => expect(app.plugins.state.value.base).toEqual([realpathSync(changed)]));
 			} finally {
 				await app.close(context);
 			}
@@ -604,7 +603,6 @@ describe("bases built after the listen", () => {
 				await app.close(context);
 			}
 		},
-		30_000,
 	);
 
 	it.skipIf(process.platform !== "linux")(
@@ -643,7 +641,6 @@ describe("bases built after the listen", () => {
 				await app.close(context);
 			}
 		},
-		30_000,
 	);
 
 	it.skipIf(process.platform !== "linux")(
@@ -698,15 +695,12 @@ describe("bases built after the listen", () => {
 				fd = -1;
 				await old.app.basesBuilt;
 				await writeFile(join(dir, "go"), "");
-				await vi.waitFor(async () => expect(await readFile(join(dir, "result"), "utf8")).toBe("lazy"), {
-					timeout: 5_000,
-				});
+				await waitFor(async () => expect(await readFile(join(dir, "result"), "utf8")).toBe("lazy"));
 			} finally {
 				if (fd >= 0) closeSync(fd);
 				await next.app.close(context);
 			}
 		},
-		30_000,
 	);
 
 	it.skipIf(process.platform !== "linux")(
@@ -737,7 +731,6 @@ describe("bases built after the listen", () => {
 				await app.close(context);
 			}
 		},
-		30_000,
 	);
 
 	it("reports a base that fails after the listen and runs on: the page answers 503, the kind's workers fail their start", async () => {
@@ -763,7 +756,7 @@ describe("bases built after the listen", () => {
 			expect((await send(port, "GET", "/_chord/web/base")).status).toBe(503);
 			expect((await send(port, "GET", "/_chord/owner")).status).toBe(200);
 			const notes = app.host.hold(Notes, { id: "p1" }, context);
-			await vi.waitFor(() => expect(notes.state.value.kind).toBe("failed"));
+			await waitFor(() => expect(notes.state.value.kind).toBe("failed"));
 			expect(notes.state.value).toMatchObject({ cause: { error: { message: "worker failed to start" } } });
 			notes.release();
 		} finally {
@@ -786,7 +779,7 @@ describe('restart needed (decision "A base change answers restart needed")', () 
 			const base = app.web!.base;
 			expect((await app.applyChanges(context)).restartNeeded).toEqual([]);
 			await writeFile(join(dir, "dep.ts"), "export const v = 2;\n");
-			await vi.waitFor(() => expect(app.plugins.state.value.base).toBe(true), { timeout: 5_000 });
+			await waitFor(() => expect(app.plugins.state.value.base).toEqual([join(dir, "dep.ts")]));
 			const result = await app.applyChanges(context);
 			expect(result.restartNeeded).toEqual([join(dir, "dep.ts")]);
 			expect(result.steps.map(({ name, hosts }) => `${name} ${hosts.map(({ kind }) => kind).join(",")}`)).toEqual([
@@ -846,7 +839,6 @@ describe('restart needed (decision "A base change answers restart needed")', () 
 			);
 			expect(stdout).toEqual(["loaded 1 early waiting answers true true"]);
 		},
-		60_000,
 	);
 
 	it.skipIf(process.platform !== "linux")(
@@ -877,13 +869,12 @@ describe('restart needed (decision "A base change answers restart needed")', () 
 					await Promise.race([applied, new Promise((resolve) => setTimeout(() => resolve("pending"), 400))]),
 				).toBe("settled");
 				// Only the test's own end of the pipe stays: the watcher never keeps it open for a read that waits.
-				await vi.waitFor(() => expect(opened()).toBe(1));
+				await waitFor(() => expect(opened()).toBe(1));
 			} finally {
 				held.close();
 				await app.close(context);
 			}
 		},
-		15_000,
 	);
 
 	it("keeps a base that did not build restart needed, also once its file is fixed (round 1, must 14)", async () => {
@@ -895,12 +886,12 @@ describe('restart needed (decision "A base change answers restart needed")', () 
 		});
 		try {
 			await app.baseWatched;
-			expect(app.plugins.state.value.base).toBe(true);
+			expect(app.plugins.state.value.base).toEqual([join(dir, "main.ts")]);
 			await writeFile(join(dir, "main.ts"), "export const fixed = 1;\n");
 			await new Promise((resolve) => setTimeout(resolve, 200));
 			const result = await app.applyChanges(context);
 			expect(result.restartNeeded).toEqual([join(dir, "main.ts")]);
-			expect(app.plugins.state.value.base).toBe(true);
+			expect(app.plugins.state.value.base).toEqual([join(dir, "main.ts")]);
 		} finally {
 			await app.close(context);
 		}
@@ -939,7 +930,6 @@ describe("the kit's close and its surfaces (round 1, must 5)", () => {
 				await asking;
 			}
 		},
-		15_000,
 	);
 });
 
@@ -990,7 +980,7 @@ describe("export and import per address", () => {
 		copy.release();
 		notes.release();
 		await app.close(context);
-	}, 60_000);
+	});
 
 	it("refuses the worker's data object to any principal but the server's", async () => {
 		const base = await tempDir();
@@ -1006,7 +996,7 @@ describe("export and import per address", () => {
 		expect(refused).toMatchObject({ code: "forbidden" });
 		notes.release();
 		await app.close(context);
-	}, 60_000);
+	});
 
 	it("exports without a worker under its lock: a hold arriving meanwhile starts the worker after it (review M1)", async () => {
 		const base = await tempDir();
@@ -1045,7 +1035,7 @@ describe("export and import per address", () => {
 		expect(ref.text.value).toBe("one");
 		ref.release();
 		await app.close(context);
-	}, 60_000);
+	});
 
 	it("leaves a failed address failed after an export (recheck N5)", async () => {
 		const base = await tempDir();
@@ -1082,7 +1072,7 @@ describe("export and import per address", () => {
 		expect(status()).toBe("failed");
 		hold.release();
 		await app.close(context);
-	}, 60_000);
+	});
 
 	it("round-trips a worker's documents, tables and files; refuses an existing address", async () => {
 		const base = await tempDir();
@@ -1118,7 +1108,7 @@ describe("export and import per address", () => {
 			'an archive of "chord-test", not "other-app"',
 		);
 		await other.app.close(context);
-	}, 60_000);
+	});
 
 	it("carries the server's records and rows of the address: copied, refused, replaced and deleted with it", async () => {
 		const base = await tempDir();
@@ -1159,7 +1149,7 @@ describe("export and import per address", () => {
 		expect(await meta.get("p1", context)).toEqual({ title: "first", labels: ["red"] });
 		meta.release();
 		await app.close(context);
-	}, 60_000);
+	});
 
 	it("orders an import and a delete around the server's one commit: undone before it, kept after an unknown outcome", async () => {
 		const base = await tempDir();
@@ -1220,12 +1210,13 @@ describe("export and import per address", () => {
 		await app.deleteData(Project({ id: "p1" }), context);
 		expect(await readdir(projects)).not.toContain("project%7Cp1");
 		await app.close(context);
-	}, 60_000);
+	});
 });
 
 /**
  * Runs a start script in `dir` (a child Node process, the script its entry: what the kit scans): `head` at its top, a
- * server started with an empty plugins root (`started`, its reports in `errors`, `until(base)` waiting for the mark),
+ * server started with an empty plugins root (`started`, its reports in `errors`, `named()` the base files its marks name
+ * by file name, `until(files)` waiting until they are `files`: comma-separated, `none` for none),
  * then `body`; what it printed, by line.
  */
 async function runStart(dir: string, head: readonly string[], body: readonly string[]): Promise<string[]> {
@@ -1237,11 +1228,13 @@ async function runStart(dir: string, head: readonly string[], body: readonly str
 		[
 			`import { closeSync, constants, openSync, readdirSync, readlinkSync, unlinkSync, writeSync } from "node:fs";`,
 			`import { writeFile } from "node:fs/promises";`,
+			`import { basename } from "node:path";`,
 			`import { BACKGROUND_CONTEXT as context } from ${JSON.stringify(ctx)};`,
 			`import { startServer } from ${JSON.stringify(app)};`,
 			...head,
 			"const errors: { kind: string }[] = [];",
-			"const until = async (value: boolean) => { while (started.plugins.state.value.base !== value) await new Promise((resolve) => setTimeout(resolve, 20)); };",
+			'const named = () => started.plugins.state.value.base.map((path) => basename(path)).join(",") || "none";',
+			"const until = async (files: string) => { while (named() !== files) await new Promise((resolve) => setTimeout(resolve, 20)); };",
 			"const started = await startServer({",
 			`\tname: "chord-test", dataDir: ${JSON.stringify(join(dir, "data"))}, root: ${JSON.stringify(join(dir, "plugins"))},`,
 			'\tapi: { name: "@test/app", versions: ["v1"], modules: { "@test/app/v1": {} } }, kinds: { server: { platform: "node" } },',

@@ -1,8 +1,8 @@
 // The topology tier (`test/topology.ts`): the server and session workers as hosts in one process. What it pins of the
-// base: the route's admission (a caller reaches a session's worker only while `SessionAgent` lets it in, followed live;
-// a worker never reaches another session's worker; the server's own holds are admitted without asking; no worker starts
-// for a refused caller), the runner's and the control plugin's facets reloaded while in use, and what a hold of a
-// session's worker costs in counted reads.
+// base: the route's admission (a caller reaches a session's worker only while `SessionAccess` lets it in, followed
+// live; a worker never reaches another session's worker; the server's own holds are admitted without asking; no worker
+// starts for a refused caller), the runner's and the control plugin's facets reloaded while in use, and what a hold of
+// a session's worker costs in counted reads.
 
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
@@ -72,6 +72,24 @@ describe("the route's admission", () => {
 	});
 });
 
+describe("the current worker", () => {
+	it("is the greeted worker's incarnation until its link closes, for the report fence", async () => {
+		const { t, id } = await withSession();
+		assert.equal(t.currentWorker(id), undefined);
+		await (await t.client(ANN)).get(Probe, { session: id }, context);
+		const worker = t.workers.get(id)!;
+		await eventually(
+			() => t.currentWorker(id),
+			(current) => current === worker.host.incarnation,
+		);
+		await worker.host.close(context);
+		await eventually(
+			() => t.currentWorker(id),
+			(current) => current === undefined,
+		);
+	});
+});
+
 describe("reloads while in use", () => {
 	it("the control plugin: its commands `stop` and `apply` are there again", async () => {
 		const { t } = await withSession();
@@ -99,7 +117,7 @@ describe("reloads while in use", () => {
 });
 
 describe("counted work", () => {
-	// The route's admission follows the caller's `SessionAgent`: one read (the probe's answer) per caller, shared by
+	// The route's admission follows the caller's `SessionAccess`: one read (the probe's answer) per caller, shared by
 	// every hold of that caller; the worker's own start reads nothing on the server.
 	it("a hold of a session's worker costs the caller's one agent-thing read; a second hold of the same caller none", async () => {
 		const { t, id } = await withSession();

@@ -88,7 +88,7 @@ export type KnownApi =
 export type Api = KnownApi | (string & {});
 
 // 注：图片生成和分类器的协议，阶段 1 可以跳过。
-export type KnownImageApi = "openrouter-images" | "pi-image";
+export type KnownImageApi = "openrouter-chat-images" | "openrouter-images" | "pi-image";
 
 export type ImageApi = KnownImageApi | (string & {});
 
@@ -459,6 +459,8 @@ export interface ClassifierOptions extends ProviderRequestOptions<ClassifierMode
 	 * APIs that cannot apply it ignore it.
 	 */
 	temperature?: number;
+	/** Optional session identifier. */
+	sessionId?: string;
 }
 
 export interface ImagesOptions extends ProviderRequestOptions<ImageModel<ImageApi>> {
@@ -466,6 +468,8 @@ export interface ImagesOptions extends ProviderRequestOptions<ImageModel<ImageAp
 	aspectRatio?: string;
 	/** Desired resolution, e.g. `"1K"`, `"2K"`, `"4K"`. Sent to the provider unchanged; supported values depend on the model. */
 	size?: string;
+	/** Optional session identifier. */
+	sessionId?: string;
 	/**
 	 * Optional metadata to include in API requests.
 	 * Providers extract the fields they understand and ignore the rest.

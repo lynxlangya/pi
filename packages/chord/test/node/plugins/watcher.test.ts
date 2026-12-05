@@ -19,9 +19,10 @@ import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as context, withAbortSignal } from "../../../src/context/index.ts";
 import { contentHash } from "../../../src/node/plugins/base-inputs.ts";
 import { type BuiltFacet, createPlugins, discoverPlugins, type PluginRoot } from "../../../src/node/plugins/index.ts";
-import { PluginWatcher } from "../../../src/node/plugins/watcher.ts";
+import { type PluginsState, PluginWatcher } from "../../../src/node/plugins/watcher.ts";
 import { Batch } from "../../../src/state/internal.ts";
 import { changesOf, delivered } from "../../support.ts";
+import { waitFor } from "../../wait-for.ts";
 import { makePipe } from "../pipes.ts";
 import { KINDS, settleFileEvents, tempRoot, writeFiles, writePlugin } from "./support.ts";
 
@@ -43,9 +44,9 @@ vi.mock("node:path", async (importOriginal) => {
  * Reads the watcher makes held at their open: each `open` of a path in `gates` waits for the next gate the test
  * releases (`hold`), so a test acts while a comparison's read is under way; `opens` counts the opens of each path; an
  * open or a listing (also a synchronous one) of a path in `unavailable` finds no descriptor (`EMFILE`, as when the
- * process is out of them elsewhere); `syncOpens` counts synchronous opens, `lists` the listings of each path (a listing
- * of a path `hold` holds waits too, at its start; one `holdAnswer` holds, once it has its answer); a read of a path in
- * `partial` gives at most 3 bytes at a time.
+ * process is out of them elsewhere); `syncOpens` counts synchronous opens, `syncLists` synchronous listings, `lists`
+ * the asynchronous listings of each path (a listing of a path `hold` holds waits too, at its start; one `holdAnswer`
+ * holds, once it has its answer); a read of a path in `partial` gives at most 3 bytes at a time.
  */
 const reads = vi.hoisted(() => ({
 	gates: new Map<string, (() => void)[]>(),
@@ -53,6 +54,7 @@ const reads = vi.hoisted(() => ({
 	opens: new Map<string, number>(),
 	unavailable: new Set<string>(),
 	syncOpens: new Map<string, number>(),
+	syncLists: new Map<string, number>(),
 	lists: new Map<string, number>(),
 	partial: new Set<string>(),
 	answered: new Map<string, Promise<void>[]>(),
@@ -76,7 +78,9 @@ vi.mock("node:fs", async (importOriginal) => {
 		watch: (...args: Parameters<typeof Fs.watch>) =>
 			io.deaf ? Object.assign(new EventEmitter(), { close() {} }) : actual.watch(...args),
 		readdirSync: (...args: Parameters<typeof Fs.readdirSync>) => {
-			if (reads.unavailable.has(String(args[0])))
+			const path = String(args[0]);
+			reads.syncLists.set(path, (reads.syncLists.get(path) ?? 0) + 1);
+			if (reads.unavailable.has(path))
 				throw Object.assign(new Error("test: no descriptor to spare"), { code: "EMFILE" });
 			return actual.readdirSync(...args);
 		},
@@ -225,7 +229,7 @@ describe("the watcher's marks", () => {
 			dirty: ["@test/a", "@test/b", "@test/contracts"],
 			install: [],
 			set: false,
-			base: false,
+			base: [],
 		});
 		watcher.close();
 	});
@@ -234,10 +238,10 @@ describe("the watcher's marks", () => {
 		const { root, watcher } = await watched();
 		watcher.mark(join(root, "a", "new.ts"));
 		watcher.mark(join(root, "b", "package.json"));
-		expect(watcher.value).toEqual({ dirty: ["@test/a"], install: ["@test/b"], set: false, base: false });
+		expect(watcher.value).toEqual({ dirty: ["@test/a"], install: ["@test/b"], set: false, base: [] });
 		// Installed: the mark clears, and the plugin is dirty (its packages changed).
 		watcher.installed("@test/b");
-		expect(watcher.value).toEqual({ dirty: ["@test/a", "@test/b"], install: [], set: false, base: false });
+		expect(watcher.value).toEqual({ dirty: ["@test/a", "@test/b"], install: [], set: false, base: [] });
 		watcher.close();
 	});
 
@@ -252,7 +256,7 @@ describe("the watcher's marks", () => {
 		expect(watcher.value).toMatchObject({ set: true, dirty: ["@test/b"] });
 		await writeFile(join(base, "core.ts"), "export {};");
 		watcher.mark(join(base, "core.ts"));
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ base: true }), { timeout: 5_000 });
+		await waitFor(() => expect(watcher.value).toMatchObject({ base: [join(base, "core.ts")] }));
 		watcher.close();
 	});
 
@@ -271,10 +275,10 @@ describe("the watcher's marks", () => {
 		watcher.mark(join(elsewhere, "sibling.ts"));
 		watcher.mark(join(elsewhere, "node_modules", "react", "index.js"));
 		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect(watcher.value).toMatchObject({ base: false });
+		expect(watcher.value).toMatchObject({ base: [] });
 		// A real event on the file: its directory is watched.
 		await writeFile(join(elsewhere, "entry.ts"), "export {};");
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ base: true }), { timeout: 5_000 });
+		await waitFor(() => expect(watcher.value).toMatchObject({ base: [join(elsewhere, "entry.ts")] }));
 		expect(base).not.toBe(elsewhere);
 		watcher.close();
 	});
@@ -283,7 +287,7 @@ describe("the watcher's marks", () => {
 		const { root, watcher } = await watched();
 		watcher.mark(join(root, "a", "node_modules", "x", "index.js"));
 		watcher.mark(join(root, "a", ".git", "HEAD"));
-		expect(watcher.value).toEqual({ dirty: [], install: [], set: false, base: false });
+		expect(watcher.value).toEqual({ dirty: [], install: [], set: false, base: [] });
 		watcher.close();
 	});
 
@@ -310,7 +314,7 @@ describe("the watcher's marks", () => {
 		const changes = changesOf(await watcher.watch(context));
 		await writeFile(join(root, "a", "node_modules-free.ts"), "export {};");
 		await writeFiles(join(root, "b", "node_modules", "pkg"), { "index.js": "" });
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ dirty: ["@test/a"] }), { timeout: 5_000 });
+		await waitFor(() => expect(watcher.value).toMatchObject({ dirty: ["@test/a"] }));
 		await delivered();
 		expect(changes.at(-1)).toMatchObject({ kind: "value", value: { dirty: ["@test/a"] } });
 		watcher.close();
@@ -446,7 +450,7 @@ describe("the watcher and single-file plugins (slice 12 §4)", () => {
 		await writeFiles(root, { "hello.server.ts": "" });
 		// The write's own event is taken before the snapshot (under load it could come during the discovery below and
 		// mark `set` after it, as a later change would).
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ set: true }), { timeout: 5_000 });
+		await waitFor(() => expect(watcher.value).toMatchObject({ set: true }));
 		watcher.mark(join(root, "hello.server.ts"));
 		expect(watcher.value).toMatchObject({ set: true, dirty: [] });
 		const seen = watcher.discoverySnapshot();
@@ -515,10 +519,10 @@ describe("the watcher, fix round 1", () => {
 	it("watches a directory that appears later, and marks the files in it", async () => {
 		const { root, watcher } = await watched();
 		await writeFiles(join(root, "a", "lib"), { "first.ts": "" });
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ dirty: ["@test/a"] }), { timeout: 5_000 });
+		await waitFor(() => expect(watcher.value).toMatchObject({ dirty: ["@test/a"] }));
 		watcher.applied(["@test/a"], watcher.snapshot(["@test/a"]));
 		await writeFile(join(root, "a", "lib", "second.ts"), "export {};");
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ dirty: ["@test/a"] }), { timeout: 5_000 });
+		await waitFor(() => expect(watcher.value).toMatchObject({ dirty: ["@test/a"] }));
 		watcher.close();
 	});
 });
@@ -527,7 +531,7 @@ describe("the watcher and links", () => {
 	it("survives a link loop created under a root (its stat never escapes the callback) and still marks it (Sol)", async () => {
 		const { root, watcher } = await watched();
 		await symlink("loop", join(root, "a", "loop"));
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ dirty: ["@test/a"] }), { timeout: 5_000 });
+		await waitFor(() => expect(watcher.value).toMatchObject({ dirty: ["@test/a"] }));
 		watcher.close();
 	});
 });
@@ -545,9 +549,9 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		return { base, watcher };
 	}
 
-	/** Waits until the watcher's `base` mark is `value`. */
-	async function baseIs(watcher: PluginWatcher, value: boolean): Promise<void> {
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ base: value }), { timeout: 5_000 });
+	/** Waits until the watcher's `base` mark names `files`. */
+	async function baseIs(watcher: PluginWatcher, files: readonly string[]): Promise<void> {
+		await waitFor(() => expect(watcher.value).toMatchObject({ base: files }));
 		await settleFileEvents();
 	}
 
@@ -560,11 +564,11 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		const { base, watcher } = await based({ "core.ts": "export const a = 1;\n" });
 		await writeFile(join(base, "core.ts"), "export const a = 1;\n");
 		await settled();
-		expect(watcher.value).toMatchObject({ base: false });
+		expect(watcher.value).toMatchObject({ base: [] });
 		await writeFile(join(base, "core.ts"), "export const a = 2;\n");
-		await baseIs(watcher, true);
+		await baseIs(watcher, [join(base, "core.ts")]);
 		await writeFile(join(base, "core.ts"), "export const a = 1;\n");
-		await baseIs(watcher, false);
+		await baseIs(watcher, []);
 		watcher.close();
 	});
 
@@ -577,7 +581,7 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		await writeFile(join(base, "core.ts"), "v1");
 		watcher.mark(join(base, "core.ts"));
 		await settled();
-		expect(watcher.value).toMatchObject({ base: false });
+		expect(watcher.value).toMatchObject({ base: [] });
 		watcher.close();
 	});
 
@@ -586,11 +590,11 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		await writeFile(join(base, ".core.ts.swp"), "swap");
 		await writeFile(join(base, "notes.md"), "notes");
 		await settled();
-		expect(watcher.value).toMatchObject({ base: false });
+		expect(watcher.value).toMatchObject({ base: [] });
 		await writeFile(join(base, "extra.ts"), "export {};");
-		await baseIs(watcher, true);
+		await baseIs(watcher, [join(base, "extra.ts")]);
 		await rm(join(base, "extra.ts"));
-		await baseIs(watcher, false);
+		await baseIs(watcher, []);
 		watcher.close();
 	});
 
@@ -599,7 +603,7 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		const elsewhere = await realpath(await tempRoot());
 		await writeFiles(elsewhere, { "entry.ts": "edited after the build" });
 		watcher.recordBase(new Map([[join(elsewhere, "entry.ts"), hashOf("as built")]]));
-		await baseIs(watcher, true);
+		await baseIs(watcher, [join(elsewhere, "entry.ts")]);
 		expect(base).not.toBe(elsewhere);
 		watcher.close();
 	});
@@ -614,22 +618,22 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		);
 		await settleFileEvents();
 		await rename(base, join(parent, "moved"));
-		await baseIs(watcher, true);
+		await baseIs(watcher, [join(base, "core.ts"), join(base, "sub", "inner.ts")]);
 		await rename(join(parent, "moved"), base);
-		await baseIs(watcher, false);
+		await baseIs(watcher, []);
 		// Watched again: an edit after it came back is seen, in a subdirectory too.
 		await writeFile(join(base, "sub", "inner.ts"), "edited");
-		await baseIs(watcher, true);
+		await baseIs(watcher, [join(base, "sub", "inner.ts")]);
 		await writeFile(join(base, "sub", "inner.ts"), "inner");
-		await baseIs(watcher, false);
+		await baseIs(watcher, []);
 		// A subdirectory removed and made again with its file.
 		await rm(join(base, "sub"), { recursive: true });
-		await baseIs(watcher, true);
+		await baseIs(watcher, [join(base, "sub", "inner.ts")]);
 		await mkdir(join(base, "sub"));
 		await writeFile(join(base, "sub", "inner.ts"), "inner");
-		await baseIs(watcher, false);
+		await baseIs(watcher, []);
 		watcher.close();
-	}, 30_000);
+	});
 
 	it("follows an ancestor of a recorded file moved away and its subtree made again: edit, revert", async () => {
 		const { watcher } = await based({});
@@ -638,20 +642,20 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		await writeFiles(join(root, "parent", "child"), { "entry.ts": "v1" });
 		watcher.recordBase(new Map([[file, hashOf("v1")]]));
 		await settled();
-		expect(watcher.value).toMatchObject({ base: false });
+		expect(watcher.value).toMatchObject({ base: [] });
 		await rename(join(root, "parent"), join(root, "moved"));
-		await baseIs(watcher, true);
+		await baseIs(watcher, [file]);
 		await writeFiles(join(root, "parent", "child"), { "entry.ts": "v2" });
 		await settled();
-		expect(watcher.value).toMatchObject({ base: true });
+		expect(watcher.value).toMatchObject({ base: [file] });
 		await writeFile(file, "v1");
-		await baseIs(watcher, false);
+		await baseIs(watcher, []);
 		await writeFile(file, "v3");
-		await baseIs(watcher, true);
+		await baseIs(watcher, [file]);
 		await writeFile(file, "v1");
-		await baseIs(watcher, false);
+		await baseIs(watcher, []);
 		watcher.close();
-	}, 30_000);
+	});
 
 	it("renews the watch of an ancestor removed and made again while the recorded directory is missing", async () => {
 		const { watcher } = await based({});
@@ -659,16 +663,16 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		await mkdir(join(root, "a"));
 		const file = join(root, "a", "b", "x.ts");
 		watcher.recordBase(new Map([[file, hashOf("as built")]]));
-		await baseIs(watcher, true);
+		await baseIs(watcher, [file]);
 		rmSync(join(root, "a"), { recursive: true });
 		mkdirSync(join(root, "a"));
 		await settled();
 		await writeFiles(join(root, "a", "b"), { "x.ts": "as built" });
-		await baseIs(watcher, false);
+		await baseIs(watcher, []);
 		await writeFile(file, "edited");
-		await baseIs(watcher, true);
+		await baseIs(watcher, [file]);
 		watcher.close();
-	}, 30_000);
+	});
 
 	it.skipIf(process.platform !== "linux")(
 		"reads one path in order: a second comparison waits for the first, held at its open, and decides",
@@ -681,20 +685,19 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 			// The first comparison is held at its read; a second one is queued behind it, not reading beside it.
 			void watcher.recordBase(new Map([[file, hashOf("as built")]]));
 			watcher.mark(file);
-			await vi.waitFor(() => expect(opens(file)).toBe(1));
+			await waitFor(() => expect(opens(file)).toBe(1));
 			await settled();
 			expect(opens(file)).toBe(1);
 			// The first read gets other bytes: marked.
 			first!();
-			await baseIs(watcher, true);
+			await baseIs(watcher, [file]);
 			// Only now does the second read open the file, and it decides: the recorded bytes.
-			await vi.waitFor(() => expect(opens(file)).toBe(2));
+			await waitFor(() => expect(opens(file)).toBe(2));
 			await writeFile(file, "as built");
 			second!();
-			await baseIs(watcher, false);
+			await baseIs(watcher, []);
 			watcher.close();
 		},
-		30_000,
 	);
 
 	it.skipIf(process.platform !== "linux")(
@@ -707,7 +710,7 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 			await writeFile(file, "as built");
 			await watcher.recordBase(new Map([[file, hashOf("as built")]]));
 			await settled();
-			expect(watcher.value).toMatchObject({ base: false });
+			expect(watcher.value).toMatchObject({ base: [] });
 			const before = opens(file);
 			for (let round = 0; round < 20; round++) {
 				await chmod(join(root, "ancestor"), round % 2 === 0 ? 0o700 : 0o755);
@@ -717,12 +720,11 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 			// A renewal would compare the file again.
 			expect(opens(file)).toBe(before);
 			await rename(join(root, "ancestor"), join(root, "moved"));
-			await baseIs(watcher, true);
+			await baseIs(watcher, [file]);
 			await rename(join(root, "moved"), join(root, "ancestor"));
-			await baseIs(watcher, false);
+			await baseIs(watcher, []);
 			watcher.close();
 		},
-		30_000,
 	);
 
 	it("keeps a file two bases read with different bytes marked whatever it holds", async () => {
@@ -732,10 +734,10 @@ describe("base code compared with what the running bases read (p3 step 0a)", () 
 		await writeFiles(elsewhere, { "shared.ts": "first" });
 		watcher.recordBase(new Map([[file, hashOf("first")]]));
 		watcher.recordBase(new Map([[file, hashOf("second")]]));
-		await baseIs(watcher, true);
+		await baseIs(watcher, [file]);
 		await writeFile(file, "second");
 		await settled();
-		expect(watcher.value).toMatchObject({ base: true });
+		expect(watcher.value).toMatchObject({ base: [file] });
 		watcher.close();
 	});
 });
@@ -766,7 +768,7 @@ describe('base changes named for a restart (decision "A base change answers rest
 		watcher.mark(join(dir, "dep.ts"));
 		expect(await watcher.changedBaseNow()).toEqual([join(dir, "dep.ts")]);
 		expect(await watcher.changedBase(context)).toEqual([join(dir, "dep.ts")]);
-		expect(watcher.value).toMatchObject({ base: true });
+		expect(watcher.value).toMatchObject({ base: [join(dir, "dep.ts")] });
 		await writeFile(join(dir, "dep.ts"), "d1");
 		watcher.mark(join(dir, "dep.ts"));
 		expect(await watcher.changedBaseNow()).toEqual([]);
@@ -785,7 +787,7 @@ describe('base changes named for a restart (decision "A base change answers rest
 			const [read] = hold(file, 1);
 			await writeFile(file, "v2");
 			watcher.mark(file);
-			await vi.waitFor(() => expect(reads.waiting.get(file)).toEqual([]));
+			await waitFor(() => expect(reads.waiting.get(file)).toEqual([]));
 			const controller = new AbortController();
 			const aborted = watcher.changedBase(withAbortSignal(controller.signal, context));
 			controller.abort(new Error("cancel Apply"));
@@ -797,7 +799,6 @@ describe('base changes named for a restart (decision "A base change answers rest
 			expect(await waiting).toEqual([file]);
 			watcher.close();
 		},
-		20_000,
 	);
 
 	it("ends a wait for a comparison under way at the close, answering what it knows (Astra, round 2, must 3)", async () => {
@@ -808,7 +809,7 @@ describe('base changes named for a restart (decision "A base change answers rest
 		await watcher.recordBase(new Map([[file, hashOf("v1")]]));
 		const [read] = hold(file, 1);
 		watcher.mark(file);
-		await vi.waitFor(() => expect(reads.waiting.get(file)).toEqual([]));
+		await waitFor(() => expect(reads.waiting.get(file)).toEqual([]));
 		await writeFile(file, "v2");
 		const answer = watcher.changedBaseNow();
 		watcher.close();
@@ -816,7 +817,7 @@ describe('base changes named for a restart (decision "A base change answers rest
 		// What the comparison reads after the close is dropped.
 		read!();
 		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect(watcher.value).toMatchObject({ base: false });
+		expect(watcher.value).toMatchObject({ base: [] });
 	});
 
 	it.skipIf(process.platform !== "linux")(
@@ -833,7 +834,6 @@ describe('base changes named for a restart (decision "A base change answers rest
 			expect(selfHolds(file)).toBe(false);
 			watcher.close();
 		},
-		20_000,
 	);
 
 	it("names a source file new in a base directory, also once a later base's record names it (Astra 7, round 1)", async () => {
@@ -842,9 +842,9 @@ describe('base changes named for a restart (decision "A base change answers rest
 		await settleFileEvents();
 		const file = join(dir, "new.ts");
 		await writeFile(file, "hi");
-		await vi.waitFor(() => expect(watcher.value).toMatchObject({ base: true }), { timeout: 5_000 });
+		await waitFor(() => expect(watcher.value).toMatchObject({ base: [file] }));
 		await watcher.recordBase(new Map([[file, hashOf("hi")]]));
-		expect(watcher.value).toMatchObject({ base: true });
+		expect(watcher.value).toMatchObject({ base: [file] });
 		expect(await watcher.changedBase(context)).toEqual([file]);
 		watcher.close();
 	});
@@ -902,6 +902,188 @@ describe('base changes named for a restart (decision "A base change answers rest
 	});
 });
 
+describe("the marks name the changed base files, kept from comparisons (ERNDL-1315)", () => {
+	/** A watcher of the base paths `base` (files or directories) and no roots, whose `fs.watch` delivers nothing. */
+	function unwatched(base: readonly string[] = []): PluginWatcher {
+		return new PluginWatcher(
+			{ roots: [], base, kinds: KINDS, failed: () => {}, compareFailed: () => {} },
+			new Batch(() => {}, undefined),
+		);
+	}
+
+	/** The marks as `PluginsState` (the watcher is a JSON source; `Plugins.state` gives it this type the same way). */
+	const marks = (watcher: PluginWatcher) => watcher.value as unknown as PluginsState;
+
+	it("names an edited base file and publishes it to a watch; a second one joins it, in order", async () => {
+		await deaf(async () => {
+			const dir = await realpath(await tempRoot());
+			const [second, first] = [join(dir, "a.ts"), join(dir, "b.ts")];
+			await writeFiles(dir, { "a.ts": "a1", "b.ts": "b1" });
+			const watcher = unwatched();
+			try {
+				await watcher.recordBase(
+					new Map([
+						[first, hashOf("b1")],
+						[second, hashOf("a1")],
+					]),
+				);
+				const changes = changesOf(await watcher.watch(context));
+				expect(marks(watcher).base).toEqual([]);
+				// Each save's event (`mark`) starts its comparison; the list is what the comparisons found.
+				await writeFile(first, "b2");
+				watcher.mark(first);
+				await watcher.changedBaseNow();
+				await delivered();
+				expect(changes.at(-1)).toMatchObject({ kind: "value", value: { base: [first] } });
+				await writeFile(second, "a2");
+				watcher.mark(second);
+				await watcher.changedBaseNow();
+				await delivered();
+				expect(changes.at(-1)).toMatchObject({ kind: "value", value: { base: [second, first] } });
+			} finally {
+				watcher.close();
+			}
+		});
+	});
+
+	it("names a file once that is new in a base directory and differs from a record; a reason gained or lost keeps the list unpublished (round 1)", async () => {
+		await deaf(async () => {
+			const dir = await realpath(await tempRoot());
+			const file = join(dir, "new.ts");
+			const watcher = unwatched([dir]);
+			try {
+				writeFileSync(file, "v1");
+				watcher.mark(file);
+				expect(await watcher.changedBaseNow()).toEqual([file]);
+				const before = marks(watcher).base;
+				const changes = changesOf(await watcher.watch(context));
+				// A page base read other bytes of it: it is new and it differs (Astra's repro).
+				await watcher.recordBase(new Map([[file, hashOf("v0")]]));
+				expect(marks(watcher).base).toBe(before);
+				expect(await watcher.changedBase(context)).toBe(before);
+				// Saved with the bytes the page read: no longer differing, still new.
+				writeFileSync(file, "v0");
+				watcher.mark(file);
+				await watcher.changedBaseNow();
+				// Saved again: differing again, still new (Opus's repro).
+				writeFileSync(file, "v2");
+				watcher.mark(file);
+				await watcher.changedBaseNow();
+				await delivered();
+				expect({ sameArray: marks(watcher).base === before, calls: changes.length }).toEqual({
+					sameArray: true,
+					calls: 0,
+				});
+				expect(before).toEqual([file]);
+				// Another file new there changes the list: built again, the first (in both sets) still named once.
+				const other = join(dir, "other.ts");
+				writeFileSync(other, "o1");
+				watcher.mark(other);
+				await watcher.changedBaseNow();
+				await delivered();
+				expect(changes).toHaveLength(1);
+				expect(changes.at(-1)).toMatchObject({ kind: "value", value: { base: [file, other] } });
+			} finally {
+				watcher.close();
+			}
+		});
+	});
+
+	it("keeps a file reverted with no event named until the next sweep, which clears it and publishes the empty list", async () => {
+		await deaf(async () => {
+			const dir = await realpath(await tempRoot());
+			const file = join(dir, "main.ts");
+			await writeFiles(dir, { "main.ts": "v1" });
+			const watcher = unwatched();
+			try {
+				await watcher.recordBase(new Map([[file, hashOf("v1")]]));
+				await writeFile(file, "v2");
+				watcher.mark(file);
+				await watcher.changedBaseNow();
+				const changes = changesOf(await watcher.watch(context));
+				await writeFile(file, "v1");
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				expect(marks(watcher).base).toEqual([file]);
+				expect(changes).toEqual([]);
+				expect(await watcher.changedBase(context)).toEqual([]);
+				await delivered();
+				expect(changes.at(-1)).toMatchObject({ kind: "value", value: { base: [] } });
+			} finally {
+				watcher.close();
+			}
+		});
+	});
+
+	it("reads nothing for a follower: the list stays as the comparisons left it until a sweep finds the edit", async () => {
+		await deaf(async () => {
+			const dir = await realpath(await tempRoot());
+			const file = join(dir, "core.ts");
+			await writeFiles(dir, { "core.ts": "v1" });
+			const watcher = unwatched([dir]);
+			try {
+				// Every read of the file and listing of its directory, synchronous ones included.
+				const counts = () => ({
+					opens: opens(file),
+					syncOpens: reads.syncOpens.get(file),
+					lists: reads.lists.get(dir),
+					syncLists: reads.syncLists.get(dir),
+				});
+				const before = counts();
+				const changes = changesOf(await watcher.watch(context));
+				await writeFile(file, "v2");
+				for (let look = 0; look < 10; look++) expect(marks(watcher).base).toEqual([]);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				expect(counts()).toEqual(before);
+				expect(changes).toEqual([]);
+				// The sweep reads the file once, for its comparison, and lists its directory once; the follower gets what it
+				// found. Its cost is stated, not counted after it: the publication can run before `changedBase` returns.
+				expect(await watcher.changedBase(context)).toEqual([file]);
+				const swept = { ...before, opens: before.opens + 1, lists: (before.lists ?? 0) + 1 };
+				expect(counts()).toEqual(swept);
+				await delivered();
+				expect(changes.at(-1)).toMatchObject({ kind: "value", value: { base: [file] } });
+				// The publication to the follower, and its reads of the marks, read nothing either (round 1).
+				for (let look = 0; look < 10; look++) expect(marks(watcher).base).toEqual([file]);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				expect(counts()).toEqual(swept);
+			} finally {
+				watcher.close();
+			}
+		});
+	});
+
+	it("keeps the list's identity while only plugin marks change, and publishes nothing for a comparison that changes no file", async () => {
+		await deaf(async () => {
+			const { root, base, watcher } = await watched();
+			const file = join(base, "core.ts");
+			try {
+				writeFileSync(file, "v1");
+				watcher.mark(file);
+				await watcher.changedBaseNow();
+				const before = marks(watcher);
+				expect(before.base).toEqual([file]);
+				watcher.mark(join(root, "a", "own.ts"));
+				const after = marks(watcher);
+				expect(after).not.toBe(before);
+				expect(after.dirty).toEqual(["@test/a"]);
+				expect(after.base).toBe(before.base);
+				// The answer is the same array.
+				expect(await watcher.changedBase(context)).toBe(before.base);
+				const changes = changesOf(await watcher.watch(context));
+				// A save of the same bytes: its comparison finds what it knew.
+				writeFileSync(file, "v1");
+				watcher.mark(file);
+				await watcher.changedBaseNow();
+				await delivered();
+				expect(changes).toEqual([]);
+				expect(marks(watcher)).toBe(after);
+			} finally {
+				watcher.close();
+			}
+		});
+	});
+});
+
 describe("the sweep: every save before an apply counts, whatever events came (D136)", () => {
 	/**
 	 * A watcher of `roots` and the base directory `base` that cannot watch: a directory without access in the base
@@ -947,7 +1129,7 @@ describe("the sweep: every save before an apply counts, whatever events came (D1
 				await builtFrom(watcher, "@test/a", "server", [join(plugin, "server.ts")]);
 				await watcher.sweep(context);
 				expect(await watcher.changedBase(context)).toEqual([]);
-				expect(watcher.value).toMatchObject({ dirty: [], set: false, base: false });
+				expect(watcher.value).toMatchObject({ dirty: [], set: false, base: [] });
 				await writeFile(join(base, "core.ts"), "v2");
 				await writeFile(join(base, "added.ts"), "export {};");
 				await writeFile(join(plugin, "server.ts"), "export default 2;");
@@ -958,13 +1140,13 @@ describe("the sweep: every save before an apply counts, whatever events came (D1
 				);
 				await new Promise((resolve) => setTimeout(resolve, 200));
 				// No event came: nothing marked until the sweep.
-				expect(watcher.value).toMatchObject({ dirty: [], set: false, base: false });
+				expect(watcher.value).toMatchObject({ dirty: [], set: false, base: [] });
 				await watcher.sweep(context);
 				// The package.json edit is discovery's: every build discovers again (D191; plugins: "asks for an install for a
 				// package.json edited with no event").
 				expect(watcher.value).toMatchObject({ dirty: ["@test/a"], install: [], set: true });
 				expect(await watcher.changedBase(context)).toEqual([join(base, "added.ts"), join(base, "core.ts")]);
-				expect(watcher.value).toMatchObject({ base: true });
+				expect(watcher.value).toMatchObject({ base: [join(base, "added.ts"), join(base, "core.ts")] });
 			} finally {
 				watcher.close();
 				await unlock();
@@ -1080,7 +1262,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 				await watcher.sweep(context);
 				await writeFile(api, "export const v = 1;");
 				await watcher.sweep(context);
-				expect(watcher.value).toMatchObject({ dirty: [], base: false });
+				expect(watcher.value).toMatchObject({ dirty: [], base: [] });
 			} finally {
 				watcher.close();
 			}
@@ -1232,7 +1414,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 		expect(watcher.tracked).toBe(0);
 	});
 
-	it("the close ends a query held in its sweep (Astra 5)", async () => {
+	it("the close ends a query held in its sweep: it rejects with the close's reason (Astra 5; round 2)", async () => {
 		const dir = await realpath(await tempRoot());
 		const file = join(dir, "f.ts");
 		writeFileSync(file, "v1");
@@ -1241,17 +1423,49 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 		const before = opens(file);
 		try {
 			const answer = watcher.changedBase(context).then(
-				() => "settled",
-				() => "settled",
+				(files) => ({ files }),
+				(error: Error) => ({ error: error.message }),
 			);
-			await vi.waitFor(() => expect(opens(file)).toBe(before + 1));
+			await waitFor(() => expect(opens(file)).toBe(before + 1));
 			watcher.close();
-			expect(await Promise.race([answer, new Promise((resolve) => setTimeout(() => resolve("held"), 150))])).toBe(
-				"settled",
-			);
+			const settled = await Promise.race([answer, new Promise((resolve) => setTimeout(() => resolve("held"), 150))]);
+			expect(settled).toEqual({ error: "plugins: the watcher closed" });
 		} finally {
 			release!();
 		}
+	});
+
+	it("the close ends a query's wait for comparisons after its sweep: it answers what they found (round 2)", async () => {
+		await deaf(async () => {
+			const dir = await realpath(await tempRoot());
+			const file = join(dir, "f.ts");
+			writeFileSync(file, "v1");
+			const { watcher } = quiet([], [file]);
+			// The sweep's read, then an event's comparison queued behind it, held at its open.
+			const [sweepRead, eventRead] = hold(file, 2);
+			const before = opens(file);
+			try {
+				writeFileSync(file, "v2");
+				const answer = watcher.changedBase(context).then(
+					(files) => ({ files }),
+					(error: Error) => ({ error: error.message }),
+				);
+				await waitFor(() => expect(opens(file)).toBe(before + 1));
+				watcher.mark(file);
+				sweepRead!();
+				// The sweep's comparison found the edit and the sweep ended; the event's comparison is held at its read.
+				await waitFor(() => expect(opens(file)).toBe(before + 2));
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				watcher.close();
+				const settled = await Promise.race([
+					answer,
+					new Promise((resolve) => setTimeout(() => resolve("held"), 150)),
+				]);
+				expect(settled).toEqual({ files: [file] });
+			} finally {
+				eventRead!();
+			}
+		});
 	});
 
 	it("clears a base file reverted with no event: the sweep's read decides both ways (Astra 1, round 4)", async () => {
@@ -1358,7 +1572,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 		});
 	});
 
-	it.each(["close", "abort"])(
+	it.skipIf(process.platform !== "linux").each(["close", "abort"])(
 		"ends the sweep's reads at the %s: reads waiting for a descriptor are dropped, those open closed (Astra 5, round 4)",
 		async (how) => {
 			await deaf(async () => {
@@ -1376,14 +1590,14 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 						() => "settled",
 					);
 					// Eight reads open (held), the other 24 waiting for a descriptor.
-					await vi.waitFor(() => expect(opened()).toBe(8));
+					await waitFor(() => expect(opened()).toBe(8));
 					if (how === "close") watcher.close();
 					else controller.abort(new Error("cancel Apply"));
 					expect(
 						await Promise.race([answer, new Promise((resolve) => setTimeout(() => resolve("held"), 150))]),
 					).toBe("settled");
 					for (const release of releases) release();
-					await vi.waitFor(() => expect(files.filter(selfHolds)).toEqual([]));
+					await waitFor(() => expect(files.filter(selfHolds)).toEqual([]));
 					expect(opened()).toBe(8);
 				} finally {
 					for (const release of releases) release();
@@ -1425,7 +1639,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 				const controller = new AbortController();
 				const answer = watcher.changedBase(withAbortSignal(controller.signal, context));
 				// The new file's comparison finished (base set), the recorded one's read held: the caller leaves.
-				await vi.waitFor(() => expect(watcher.value).toMatchObject({ base: true }));
+				await waitFor(() => expect(watcher.value).toMatchObject({ base: [fresh] }));
 				controller.abort(new Error("cancel Apply"));
 				await expect(answer).rejects.toThrow("cancel Apply");
 				rmSync(fresh);
@@ -1450,7 +1664,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 				const [release] = hold(a, 1);
 				const before = opens(a);
 				const first = watcher.changedBase(context);
-				await vi.waitFor(() => expect(opens(a)).toBe(before + 1));
+				await waitFor(() => expect(opens(a)).toBe(before + 1));
 				writeFileSync(b, "new B");
 				release!();
 				expect(await first).toEqual([a]);
@@ -1533,7 +1747,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 				mkdirSync(feature);
 				const [release] = hold(feature, 1);
 				const first = watcher.changedBase(context);
-				await vi.waitFor(() => expect(reads.lists.get(feature)).toBe(1));
+				await waitFor(() => expect(reads.lists.get(feature)).toBe(1));
 				rmSync(feature, { recursive: true });
 				release!();
 				expect(await first).toEqual([]);
@@ -1558,7 +1772,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 				mkdirSync(feature, { recursive: true });
 				const [release] = hold(feature, 1);
 				const first = watcher.changedBase(context);
-				await vi.waitFor(() => expect(reads.lists.get(feature)).toBe(1));
+				await waitFor(() => expect(reads.lists.get(feature)).toBe(1));
 				rmSync(feature, { recursive: true });
 				release!();
 				expect(await first).toEqual([]);
@@ -1625,7 +1839,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 			const { watcher } = quiet([root], [lib]);
 			try {
 				await watcher.sweep(context);
-				expect(watcher.value).toMatchObject({ set: false, dirty: [], base: false });
+				expect(watcher.value).toMatchObject({ set: false, dirty: [], base: [] });
 			} finally {
 				watcher.close();
 			}
@@ -1643,7 +1857,7 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 			const [child] = hold(feature, 1);
 			try {
 				const first = watcher.changedBase(context);
-				await vi.waitFor(() => expect([reads.lists.get(dir), reads.lists.get(feature)]).toEqual([1, 1]));
+				await waitFor(() => expect([reads.lists.get(dir), reads.lists.get(feature)]).toEqual([1, 1]));
 				rmSync(feature, { recursive: true });
 				parent();
 				child!();
@@ -1838,7 +2052,6 @@ describe("the sweep's own mechanics (D154, D172; ERNDL-1294 rounds 3 and 4)", ()
 			expect([[513], [1, 513]]).toContainEqual(sizes);
 			expect(unread.every(([, code]: [number, string]) => code === "EMFILE")).toBe(true);
 		},
-		60_000,
 	);
 });
 
